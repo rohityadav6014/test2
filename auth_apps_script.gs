@@ -1,35 +1,47 @@
 // Vivek Finance - Auth & Submissions proxy
-// Deploy as Web App. Execute as: Me. Who has access: Anyone.
+// Deploy as Web App.  Execute as: Me.  Who has access: Anyone.
 //
-// Two responsibilities:
-//   1. Authenticate against the SHEET_ID spreadsheet (looking up User ID column)
-//   2. Accept form submissions and append rows into a separate "submissions"
-//      spreadsheet, auto-created on first use, with 3 tabs:
-//          Account Opening | KYC Form | Modification
-//      Each row begins with Date | Time | User ID, then the form fields.
+// Responsibilities:
+//   1. Authenticate against the USERS spreadsheet (SHEET_ID) by looking up the
+//      User ID / Email column.
+//   2. Accept form submissions and append each one as a NEW ROW into a separate
+//      submissions spreadsheet, auto-created on first use, with 4 tabs - one per
+//      account type:
+//          Sole / Single | Joint | Corporate | HUF
+//      Each row begins with:  Date & Time | Form Type | User ID  then the form
+//      fields.  "Form Type" records whether the row is an Account Opening, KYC,
+//      or Modification submission, so all three live together in one tab.
 //
 // Endpoint contract:
-//   action=login (default if omitted) - body: userid, password
-//   action=submit - body: form (account_opening|kyc|modification),
+//   action=login  (default if omitted) - body: userid, password
+//   action=submit - body: form (e.g. "sole account opening", "joint kyc",
+//                         "corporate modification", "huf account opening"),
 //                         userid, plus every form field as a flat key.
 
-const SHEET_ID = '1taIJ5YyrJAbEJ8vLGqGScyrzWbtEeeJ_Zx_nktAn85Y';
+const SHEET_ID = '1taIJ5YyrJAbEJ8vLGqGScyrzWbtEeeJ_Zx_nktAn85Y'; // users / login sheet
 const TZ = 'Asia/Kolkata';
 
-const SUBMISSION_TABS = {
-  'sole account opening': 'Sole Account Opening',
-  'sole kyc': 'Sole KYC',
-  'sole modification': 'Sole Modification',
-  'joint account opening': 'Joint Account Opening',
-  'joint kyc': 'Joint KYC',
-  'joint modification': 'Joint Modification',
-  'corporate account opening': 'Corporate Account Opening',
-  'corporate kyc': 'Corporate KYC',
-  'corporate modification': 'Corporate Modification',
-  'huf account opening': 'HUF Account Opening',
-  'huf kyc': 'HUF KYC',
-  'huf modification': 'HUF Modification'
+// Bumping this property key forces a fresh submissions spreadsheet to be created
+// (the old one is left untouched). Increment the suffix if you ever want a new one.
+const SUBMISSIONS_PROP = 'SUBMISSIONS_SHEET_ID_V4';
+const SUBMISSIONS_TITLE = 'Vivek Finance - Client Form Submissions';
+
+// The four account-type tabs. Order here is the order the tabs are created in.
+const ACCOUNT_TABS = {
+  sole:      'Sole / Single',
+  joint:     'Joint',
+  corporate: 'Corporate',
+  huf:       'HUF'
 };
+
+// Friendly labels for the "Form Type" column.
+const FORM_TYPE_LABELS = {
+  'account opening': 'Account Opening',
+  'kyc':             'KYC',
+  'modification':    'Modification'
+};
+
+const BASELINE_HEADERS = ['Date & Time', 'Form Type', 'User ID'];
 
 function doPost(e) { return handle(e); }
 function doGet(e)  { return handle(e); }
@@ -89,113 +101,158 @@ function handleLogin(params) {
 // ---------------------------------------------------------------------------
 
 function handleSubmit(params) {
-  const formType = String(params.form || '').toLowerCase();
-  const tabName = SUBMISSION_TABS[formType] || 'Submissions';
+  // form looks like "sole account opening" / "joint kyc" / "corporate modification".
+  const rawForm = String(params.form || '').toLowerCase().trim();
+  const parsed = parseForm(rawForm);          // { accountKey, formType }
+  const tabName = ACCOUNT_TABS[parsed.accountKey] || 'Other';
+  const formTypeLabel = FORM_TYPE_LABELS[parsed.formType] || (parsed.formType || 'Unknown');
 
   const userId = String(params.userid || params.userId || '').trim();
 
-  const ss = getSubmissionsSpreadsheet();
-  let sheet = ss.getSheetByName(tabName);
-  if (!sheet) sheet = ss.insertSheet(tabName);
-
-  // Combine names
-  function mergeName(pfx, f, m, l) {
-    var arr = [];
-    if (pfx) arr.push(pfx);
-    if (f) arr.push(f);
-    if (m) arr.push(m);
-    if (l) arr.push(l);
-    return arr.join(' ').trim();
+  // Ordered [{header, value}] from the client. The client sends a single JSON
+  // "payload" param because Apps Script's e.parameter does NOT preserve the POST
+  // field order - carrying the order ourselves keeps sheet columns in form order.
+  var fields = [];
+  if (params.payload) {
+    try { fields = JSON.parse(params.payload) || []; } catch (e) { fields = []; }
+  } else {
+    // Fallback for flat-field clients (column order not guaranteed).
+    mergeHolderNames(params);
+    var SKIP = ['action', 'form', 'userid', 'userId', 'user_id', 'password', 'payload'];
+    Object.keys(params).forEach(function (k) {
+      if (SKIP.indexOf(k) < 0) fields.push({ header: k, value: params[k] });
+    });
   }
 
-  // Holder 1
+  // Use a document lock so concurrent submissions can't clobber the header row
+  // or land on the same row.
+  const lock = LockService.getScriptLock();
+  try { lock.waitLock(20000); } catch (e) { /* proceed best-effort */ }
+
+  try {
+    const ss = getSubmissionsSpreadsheet();
+    var sheet = ss.getSheetByName(tabName);
+    if (!sheet) {
+      sheet = ss.insertSheet(tabName);
+      initSheetHeaders(sheet);
+    }
+
+    // Existing headers (row 1), trimming trailing blanks.
+    var headers = [];
+    if (sheet.getLastColumn() > 0) {
+      headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0].map(function (h) { return String(h); });
+    }
+    while (headers.length && headers[headers.length - 1] === '') headers.pop();
+
+    // Guarantee the baseline columns exist, in order, at the front.
+    headers = BASELINE_HEADERS.concat(headers.filter(function (h) { return BASELINE_HEADERS.indexOf(h) < 0; }));
+
+    // Fold in this submission's fields IN ORDER, and remember their values.
+    var valueMap = {};
+    fields.forEach(function (f) {
+      var h = String(f && f.header != null ? f.header : '').trim();
+      if (!h || BASELINE_HEADERS.indexOf(h) >= 0) return;
+      if (headers.indexOf(h) < 0) headers.push(h);
+      valueMap[h] = (f && f.value != null) ? f.value : '';
+    });
+
+    // Persist (possibly widened) header row.
+    sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+    sheet.setFrozenRows(1);
+    sheet.getRange(1, 1, 1, headers.length).setFontWeight('bold').setBackground('#1a1a1a').setFontColor('#f0f0f0');
+
+    // Build the row in header order and append it (always a new, next-empty row).
+    const datetime = Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd HH:mm:ss');
+    const row = headers.map(function (h) {
+      if (h === 'Date & Time') return datetime;
+      if (h === 'Form Type')   return formTypeLabel;
+      if (h === 'User ID')     return userId;
+      return valueMap[h] === undefined ? '' : valueMap[h];
+    });
+    sheet.appendRow(row);
+
+    return json({
+      ok: true,
+      tab: tabName,
+      formType: formTypeLabel,
+      row: sheet.getLastRow(),
+      spreadsheetUrl: ss.getUrl()
+    });
+  } finally {
+    try { lock.releaseLock(); } catch (e) {}
+  }
+}
+
+// Split "corporate account opening" -> { accountKey:'corporate', formType:'account opening' }.
+function parseForm(rawForm) {
+  var accountKey = '';
+  if (rawForm.indexOf('sole') === 0 || rawForm.indexOf('single') === 0) accountKey = 'sole';
+  else if (rawForm.indexOf('joint') === 0)                              accountKey = 'joint';
+  else if (rawForm.indexOf('corporate') === 0 || rawForm.indexOf('company') === 0) accountKey = 'corporate';
+  else if (rawForm.indexOf('huf') === 0)                                accountKey = 'huf';
+
+  var rest = rawForm;
+  ['sole', 'single', 'joint', 'corporate', 'company', 'huf'].forEach(function (p) {
+    if (rest.indexOf(p) === 0) rest = rest.slice(p.length);
+  });
+  rest = rest.trim();
+
+  var formType = '';
+  if (rest.indexOf('account opening') >= 0 || rest.indexOf('opening') >= 0 || rest.indexOf('application') >= 0) formType = 'account opening';
+  else if (rest.indexOf('kyc') >= 0)          formType = 'kyc';
+  else if (rest.indexOf('modification') >= 0) formType = 'modification';
+
+  return { accountKey: accountKey, formType: formType };
+}
+
+function mergeHolderNames(params) {
+  function mergeName(pfx, f, m, l) {
+    return [pfx, f, m, l].filter(function (x) { return x; }).join(' ').trim();
+  }
   var n1 = mergeName(params.prefix || params.h1_prefix, params.firstName || params.h1_firstName, params.middleName || params.h1_middleName, params.lastName || params.h1_lastName);
   if (n1) {
     params['Holder 1 Full Name'] = n1;
-    ['prefix', 'firstName', 'middleName', 'lastName', 'h1_prefix', 'h1_firstName', 'h1_middleName', 'h1_lastName'].forEach(function(k) { delete params[k]; });
+    ['prefix', 'firstName', 'middleName', 'lastName', 'h1_prefix', 'h1_firstName', 'h1_middleName', 'h1_lastName'].forEach(function (k) { delete params[k]; });
   }
-
-  // Holder 2
   var n2 = mergeName(params.h2_prefix, params.h2_firstName, params.h2_middleName, params.h2_lastName);
   if (n2) {
     params['Holder 2 Full Name'] = n2;
-    ['h2_prefix', 'h2_firstName', 'h2_middleName', 'h2_lastName'].forEach(function(k) { delete params[k]; });
+    ['h2_prefix', 'h2_firstName', 'h2_middleName', 'h2_lastName'].forEach(function (k) { delete params[k]; });
   }
-
-  // Holder 3
   var n3 = mergeName(params.h3_prefix, params.h3_firstName, params.h3_middleName, params.h3_lastName);
   if (n3) {
     params['Holder 3 Full Name'] = n3;
-    ['h3_prefix', 'h3_firstName', 'h3_middleName', 'h3_lastName'].forEach(function(k) { delete params[k]; });
+    ['h3_prefix', 'h3_firstName', 'h3_middleName', 'h3_lastName'].forEach(function (k) { delete params[k]; });
   }
-
-  // Existing headers (row 1)
-  var headers = [];
-  if (sheet.getLastColumn() > 0) {
-    headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0].map(function (h) { return String(h); });
-  }
-  // Strip any trailing empty headers
-  while (headers.length && headers[headers.length - 1] === '') headers.pop();
-
-  // Make sure the baseline headers exist (in this order at the start)
-  var baseline = ['Date & Time', 'User ID'];
-  baseline.forEach(function (h) { if (headers.indexOf(h) < 0) headers.unshift(h); });
-  // Move baseline to the front if they crept rightward
-  headers = baseline.concat(headers.filter(function (h) { return baseline.indexOf(h) < 0; }));
-
-  // Fold in any new field names from this submission
-  const SKIP = ['action', 'form', 'userid', 'userId', 'user_id', 'password'];
-  Object.keys(params).forEach(function (k) {
-    if (SKIP.indexOf(k) >= 0) return;
-    if (headers.indexOf(k) < 0) headers.push(k);
-  });
-
-  // Persist headers
-  sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
-  sheet.setFrozenRows(1);
-  sheet.getRange(1, 1, 1, headers.length).setFontWeight('bold').setBackground('#1a1a1a').setFontColor('#f0f0f0');
-
-  // Build row matched to header order
-  const now = new Date();
-  const datetime = Utilities.formatDate(now, TZ, 'yyyy-MM-dd HH:mm:ss');
-
-  const row = headers.map(function (h) {
-    if (h === 'Date & Time') return datetime;
-    if (h === 'User ID')     return userId;
-    return params[h] === undefined ? '' : params[h];
-  });
-
-  sheet.appendRow(row);
-
-  return json({
-    ok: true,
-    tab: tabName,
-    row: sheet.getLastRow(),
-    spreadsheetUrl: ss.getUrl(),
-  });
 }
 
 function getSubmissionsSpreadsheet() {
   const props = PropertiesService.getScriptProperties();
-  var ssId = props.getProperty('SUBMISSIONS_SHEET_ID');
+  var ssId = props.getProperty(SUBMISSIONS_PROP);
   if (ssId) {
     try { return SpreadsheetApp.openById(ssId); }
-    catch (err) { ssId = null; }
+    catch (err) { ssId = null; }   // stored sheet is gone - fall through and create a fresh one
   }
-  const ss = SpreadsheetApp.create('Vivek Finance - Client Form Submissions');
-  const tabs = Object.values(SUBMISSION_TABS);
+
+  const ss = SpreadsheetApp.create(SUBMISSIONS_TITLE);
+  const tabNames = Object.keys(ACCOUNT_TABS).map(function (k) { return ACCOUNT_TABS[k]; });
   const defaultSheet = ss.getSheets()[0];
-  tabs.forEach(function (name, idx) {
+  tabNames.forEach(function (name, idx) {
     var s = idx === 0 ? defaultSheet : ss.insertSheet(name);
     if (idx === 0) s.setName(name);
-    s.getRange(1, 1, 1, 2).setValues([['Date & Time', 'User ID']])
-      .setFontWeight('bold').setBackground('#1a1a1a').setFontColor('#f0f0f0');
-    s.setFrozenRows(1);
-    s.setColumnWidth(1, 160);
-    s.setColumnWidth(2, 140);
+    initSheetHeaders(s);
   });
-  props.setProperty('SUBMISSIONS_SHEET_ID', ss.getId());
+  props.setProperty(SUBMISSIONS_PROP, ss.getId());
   return ss;
+}
+
+function initSheetHeaders(s) {
+  s.getRange(1, 1, 1, BASELINE_HEADERS.length).setValues([BASELINE_HEADERS])
+    .setFontWeight('bold').setBackground('#1a1a1a').setFontColor('#f0f0f0');
+  s.setFrozenRows(1);
+  s.setColumnWidth(1, 160); // Date & Time
+  s.setColumnWidth(2, 130); // Form Type
+  s.setColumnWidth(3, 140); // User ID
 }
 
 // ---------------------------------------------------------------------------

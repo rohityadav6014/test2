@@ -207,6 +207,115 @@
       iframeFrame.src = ""; // Clear source to stop iframe execution/sounds
     }
 
+    // Build [{header, value}] for every FILLED field on a form, using the field's
+    // visible <label> as a clean, human-readable column header. Repeated entities
+    // (additional holders, directors/coparceners, nominees) are prefixed so their
+    // data never collides, and fields stay in on-screen (top-to-bottom) order.
+    function buildFriendlyFields(doc, formType) {
+      formType = (formType || '').toLowerCase();
+      var memberWord = formType.indexOf('corporate') >= 0 ? 'Director'
+                     : formType.indexOf('huf') >= 0 ? 'Coparcener'
+                     : 'Member';
+
+      function clean(s) {
+        return String(s == null ? '' : s).replace(/\s+/g, ' ').replace(/[\s:*]+$/, '').trim();
+      }
+      function stripEnum(s) { // drop leading "A. " / "1. " / "B)" numbering and trailing notes
+        s = String(s == null ? '' : s).replace(/^\s*[A-Za-z0-9]{1,3}[.)]\s+/, '');
+        s = s.split('*')[0].split('—')[0]; // drop "*..." notes and em-dash continuations
+        return clean(s);
+      }
+      function prettify(name) {
+        return clean(String(name == null ? '' : name)
+          .replace(/^h[0-9]+_/, '').replace(/^promoter_\d+_/, '')
+          .replace(/[_\-]+/g, ' ')
+          .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+          .replace(/\b\w/g, function (c) { return c.toUpperCase(); }));
+      }
+      // The main text of a <label>, ignoring nested help notes (<small>, hints)
+      // and cutting at an inline "*..." instruction so headers stay short.
+      function labelMainText(labelEl) {
+        var direct = '';
+        for (var i = 0; i < labelEl.childNodes.length; i++) {
+          if (labelEl.childNodes[i].nodeType === 3) direct += labelEl.childNodes[i].textContent;
+        }
+        var pick = clean(direct) || clean(labelEl.textContent);
+        return clean(pick.split('*')[0]);
+      }
+      function labelText(el) {
+        var t;
+        if (el.id) {
+          var esc = (window.CSS && CSS.escape) ? CSS.escape(el.id) : el.id;
+          var lf = doc.querySelector('label[for="' + esc + '"]');
+          if (lf && (t = labelMainText(lf))) return t;
+        }
+        var field = el.closest ? el.closest('.field') : null;
+        if (field) {
+          var l = field.querySelector('label');
+          if (l && (t = labelMainText(l))) return t;
+        }
+        var p = el.previousElementSibling;
+        while (p) {
+          if (p.tagName === 'LABEL' && (t = labelMainText(p))) return t;
+          p = p.previousElementSibling;
+        }
+        if (el.getAttribute && clean(el.getAttribute('aria-label'))) return clean(el.getAttribute('aria-label'));
+        if (clean(el.placeholder)) return clean(el.placeholder);
+        return prettify(el.name || el.id);
+      }
+      function sectionText(el) {
+        var fs = el.closest ? el.closest('fieldset') : null;
+        if (fs) { var lg = fs.querySelector('legend'); if (lg) return stripEnum(lg.textContent); }
+        return '';
+      }
+      var promoterMap = {}, promoterSeq = 0; // raw form index -> friendly 1-based number
+      function groupPrefix(el) {
+        var n = el.name || '', m;
+        if ((m = n.match(/^h([2-9])_/)))        return 'Holder ' + m[1];
+        if ((m = n.match(/promoter_(\d+)_/))) {
+          if (!(m[1] in promoterMap)) { promoterSeq += 1; promoterMap[m[1]] = promoterSeq; }
+          return memberWord + ' ' + promoterMap[m[1]];
+        }
+        if ((m = n.match(/nominee[_]?(\d+)?/i))) return 'Nominee' + (m[1] ? ' ' + m[1] : '');
+        return '';
+      }
+
+      var els = Array.prototype.slice.call(doc.querySelectorAll('input, select, textarea'));
+      var out = [], used = {};
+      function uniq(h) {
+        if (!used[h]) { used[h] = 1; return h; }
+        used[h] += 1; return h + ' ' + used[h];
+      }
+      els.forEach(function (el) {
+        var type = (el.type || '').toLowerCase();
+        if (['hidden', 'submit', 'button', 'reset', 'file', 'image'].indexOf(type) >= 0) return;
+        if (el.disabled) return;
+        if (type === 'radio' && !el.checked) return;
+
+        var value = (type === 'checkbox') ? (el.checked ? 'Yes' : 'No') : el.value;
+        // Skip blanks so the sheet only carries fields the user actually filled.
+        if (type !== 'checkbox' && clean(value) === '') return;
+
+        var base = labelText(el);
+        var grp = groupPrefix(el);
+        var header = grp ? (grp + ' - ' + base) : base;
+        if (used[header]) {                 // collision: qualify with the section name
+          var sec = sectionText(el);
+          if (sec) header = sec + ' - ' + (grp ? (grp + ' - ' + base) : base);
+        }
+        out.push({ header: uniq(header), value: value });
+      });
+
+      var nProm = promoterSeq;
+      if (nProm > 0) {
+        var countLabel = memberWord === 'Director' ? 'Number of Directors'
+                       : memberWord === 'Coparcener' ? 'Number of Coparceners/Members'
+                       : 'Number of Members';
+        out.push({ header: countLabel, value: String(nProm) });
+      }
+      return out;
+    }
+
     iframeFrame.addEventListener('load', function() {
       const doc = iframeFrame.contentDocument || iframeFrame.contentWindow.document;
       if (!doc) return;
@@ -231,21 +340,17 @@
             return;
           }
           
-          const inputs = Array.from(doc.querySelectorAll('input, select, textarea'));
           const params = new URLSearchParams();
           params.append('action', 'submit');
           params.append('form', currentFormType);
           params.append('userId', window.VFAuth.getSession().userId);
-          
-          inputs.forEach(el => {
-            if (!el.name) return;
-            if (el.type === 'radio' && !el.checked) return;
-            if (el.type === 'checkbox') {
-              params.append(el.name, el.checked ? 'Yes' : 'No');
-            } else {
-              params.append(el.name, el.value);
-            }
-          });
+
+          // Collect every filled field with a human-readable column header
+          // (derived from the field's visible <label>), in on-screen order, and
+          // send the whole list as ONE ordered JSON payload. Apps Script's
+          // e.parameter does not preserve POST field order, so we must carry the
+          // order ourselves to keep the sheet columns in form sequence.
+          params.append('payload', JSON.stringify(buildFriendlyFields(doc, currentFormType)));
           
           try {
             // Show toast or log
