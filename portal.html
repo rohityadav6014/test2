@@ -233,6 +233,7 @@
           
           const inputs = Array.from(doc.querySelectorAll('input, select, textarea'));
           const params = new URLSearchParams();
+          params.append('action', 'submit');
           params.append('form', currentFormType);
           params.append('userId', window.VFAuth.getSession().userId);
           
